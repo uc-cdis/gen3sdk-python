@@ -40,6 +40,38 @@ MAX_RETRIES = 3
 DEFAULT_BATCH_SIZE = 500
 SUPPORTED_CONTENT_TYPES = ["gen3_embeddings"]
 
+# Gen3 Embeddings binary vectors are little-endian floats of the width named by `precision`
+VECTOR_PRECISION_DTYPES = {"float16": "<f2", "float32": "<f4"}
+
+
+def decode_vector_base64(vector_base64: str, precision: str) -> numpy.ndarray:
+    """
+    Decode a `vector_base64` embedding from the Gen3 Embeddings API into a numpy array.
+
+    Args:
+        vector_base64 (str): URL-safe base64 of the raw vector bytes
+        precision (str): float width of the encoded vector: `float16` or `float32`
+
+    Returns:
+        numpy.ndarray: the vector, with the dtype given by `precision`
+
+    Raises:
+        ValueError: If `precision` is not supported
+    """
+    if precision not in VECTOR_PRECISION_DTYPES:
+        raise ValueError(
+            f"Unsupported vector precision: {precision}. Expected one of: "
+            f"{list(VECTOR_PRECISION_DTYPES)}"
+        )
+
+    # re-pad the string to a multiple of 4 (handles any missing '=' signs)
+    padding_needed = -len(vector_base64) % 4
+    decoded_bytes = base64.urlsafe_b64decode(vector_base64 + ("=" * padding_needed))
+
+    return numpy.frombuffer(
+        decoded_bytes, dtype=VECTOR_PRECISION_DTYPES[precision]
+    ).astype(precision)
+
 
 class Gen3File:
     """For interacting with Gen3 file management features.
@@ -282,21 +314,10 @@ class Gen3File:
                     f"`vector_base64` found but no `precision` specified. Unable to parse."
                 )
 
-            vector_data_type = (
-                numpy.float16
-                if bulk_content_guid_data["precision"] == "float16"
-                else numpy.float32
+            embedding_vector = decode_vector_base64(
+                bulk_content_guid_data["vector_base64"],
+                bulk_content_guid_data["precision"],
             )
-
-            # endpoint may be using binary representation
-            vector_base64_str = bulk_content_guid_data["vector_base64"]
-
-            # re-pad the string to a multiple of 4 (handles any missing '=' signs)
-            padding_needed = -len(vector_base64_str) % 4
-            padded_b64 = vector_base64_str + ("=" * padding_needed)
-            decoded_bytes = base64.urlsafe_b64decode(padded_b64)
-
-            embedding_vector = numpy.frombuffer(decoded_bytes, dtype=vector_data_type)
 
         if embedding_vector is None:
             embedding_vector = numpy.array(raw_vector)

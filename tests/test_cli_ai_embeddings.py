@@ -7,6 +7,9 @@ import csv
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+
+from gen3.cli.ai.embeddings import _get_collection_id_and_name
 from gen3.cli.ai.main import ai
 
 
@@ -367,3 +370,281 @@ def test_chunk_and_embed_text_success(
         assert rows[0]["authz"] == "/foo/bar"
         assert rows[0]["file"] == str(test_file)
         assert json.loads(rows[0]["embedding"]) == [0.1, 0.2]
+
+
+@patch("gen3.cli.ai.embeddings._get_collection_id_and_name")
+@patch("gen3.cli.ai.utils.EmbeddingsClient")
+def test_publish_embeddings_republishes_output_manifest(
+    patched_embeddings_client, patched_get_collection_id, runner, tmp_path, mock_ctx_obj
+):
+    """
+    Tests that embedding_id is passed through for --overwrite, and that the `self`
+    column of a publish output manifest isn't treated as metadata.
+    """
+    mocked_embeddings_client = AsyncMock()
+    mocked_embeddings_client.create_embeddings.side_effect = (
+        lambda **kwargs: _created_embeddings_response(
+            kwargs["embeddings_with_metadata"], kwargs["authz"]
+        )
+    )
+    patched_embeddings_client.return_value = mocked_embeddings_client
+    patched_get_collection_id.return_value = 1, "test_collection"
+
+    manifest_file = tmp_path / "embeddings_output.tsv"
+    _write_manifest(
+        manifest_file,
+        ["embedding_id", "embedding", "collection_id", "authz", "self", "file"],
+        [["id-0", json.dumps([0.1, 0.2]), "1", "/programs/a", "/vectorstore/x", "a1"]],
+    )
+
+    result = runner.invoke(
+        ai,
+        [
+            "embeddings",
+            "publish",
+            str(manifest_file),
+            "--default-collection",
+            "test_collection",
+            "--overwrite",
+            "--out-manifest-file",
+            str(tmp_path / "republished.tsv"),
+        ],
+        obj=mock_ctx_obj,
+    )
+    assert result.exit_code == 0, result.output
+
+    _, kwargs = mocked_embeddings_client.create_embeddings.call_args
+    assert kwargs["overwrite"] is True
+    assert kwargs["embeddings_with_metadata"] == [
+        {"embedding": [0.1, 0.2], "metadata": {"file": "a1"}, "embedding_id": "id-0"}
+    ]
+
+
+@patch("gen3.cli.ai.utils.EmbeddingsClient")
+def test_publish_embeddings_rejects_batch_size_over_api_limit(
+    patched_embeddings_client, runner, tmp_path, mock_ctx_obj
+):
+    manifest_file = tmp_path / "embeddings.tsv"
+    _write_manifest(manifest_file, ["embedding"], [[json.dumps([0.1])]])
+
+    result = runner.invoke(
+        ai,
+        ["embeddings", "publish", str(manifest_file), "--batch-size", "1001"],
+        obj=mock_ctx_obj,
+    )
+    assert result.exit_code == 2
+    assert "--batch-size" in result.output
+
+
+def test_get_collection_id_and_name_missing_collection():
+    """
+    Tests that a collection that doesn't exist fails clearly instead of with a traceback.
+    """
+    client = AsyncMock()
+    request = httpx.Request("GET", "http://localhost/vectorstore/collections/missing")
+    client.get_collection.side_effect = httpx.HTTPStatusError(
+        "404 Not Found", request=request, response=httpx.Response(404, request=request)
+    )
+
+    try:
+        _get_collection_id_and_name("missing-test-collection", client)
+    except SystemExit as exc:
+        assert exc.code == 1
+    else:
+        raise AssertionError("expected SystemExit")
+
+
+@patch("gen3.cli.ai.utils.EmbeddingsClient")
+def test_delete_embeddings_by_id(patched_embeddings_client, runner, mock_ctx_obj):
+    mocked_embeddings_client = AsyncMock()
+    patched_embeddings_client.return_value = mocked_embeddings_client
+
+    result = runner.invoke(
+        ai,
+        ["embeddings", "delete", "--collection", "c", "e1", "e2", "--yes"],
+        obj=mock_ctx_obj,
+    )
+    assert result.exit_code == 0, result.output
+
+    deleted = {
+        call.args for call in mocked_embeddings_client.delete_embedding.call_args_list
+    }
+    assert deleted == {("c", "e1"), ("c", "e2")}
+    assert "Deleted 2 of 2" in result.output
+
+
+@patch("gen3.cli.ai.utils.EmbeddingsClient")
+def test_delete_embeddings_from_manifest(
+    patched_embeddings_client, runner, tmp_path, mock_ctx_obj
+):
+    """
+    Tests deleting the embeddings in a publish output manifest, continuing past failures.
+    """
+    mocked_embeddings_client = AsyncMock()
+    request = httpx.Request("DELETE", "http://localhost/x")
+
+    async def delete_embedding(collection_name, embedding_id):
+        if embedding_id == "e2":
+            raise httpx.HTTPStatusError(
+                "404 Not Found",
+                request=request,
+                response=httpx.Response(404, request=request),
+            )
+
+    mocked_embeddings_client.delete_embedding.side_effect = delete_embedding
+    patched_embeddings_client.return_value = mocked_embeddings_client
+
+    manifest_file = tmp_path / "embeddings_output.tsv"
+    _write_manifest(
+        manifest_file,
+        ["embedding_id", "embedding"],
+        [["e1", "[0.1]"], ["e2", "[0.2]"], ["e3", "[0.3]"]],
+    )
+
+    result = runner.invoke(
+        ai,
+        [
+            "embeddings",
+            "delete",
+            "--collection",
+            "c",
+            "--manifest-file",
+            str(manifest_file),
+            "--yes",
+        ],
+        obj=mock_ctx_obj,
+    )
+    assert result.exit_code == 1
+    assert mocked_embeddings_client.delete_embedding.call_count == 3
+    assert "Failed to delete embedding 'e2'" in result.output
+    assert "Deleted 2 of 3" in result.output
+
+
+@patch("gen3.cli.ai.utils.EmbeddingsClient")
+def test_delete_embeddings_asks_for_confirmation(
+    patched_embeddings_client, runner, mock_ctx_obj
+):
+    mocked_embeddings_client = AsyncMock()
+    patched_embeddings_client.return_value = mocked_embeddings_client
+
+    result = runner.invoke(
+        ai,
+        ["embeddings", "delete", "--collection", "c", "e1"],
+        obj=mock_ctx_obj,
+        input="n\n",
+    )
+    assert result.exit_code == 1
+    assert "Permanently delete 1 embedding(s)" in result.output
+    mocked_embeddings_client.delete_embedding.assert_not_called()
+
+
+def _search_response():
+    return {
+        "embeddings": [
+            {
+                "id": "e1",
+                "distance_metric": "cosine_similarity",
+                "value": 0.9,
+                "embedding": {"embedding_id": "e1", "vector": [0.5, 0.25]},
+            }
+        ],
+        "collections": [{"id": 1, "collection_name": "c"}],
+    }
+
+
+@patch("gen3.cli.ai.utils.EmbeddingsClient")
+def test_search_embeddings_in_collection(
+    patched_embeddings_client, runner, mock_ctx_obj
+):
+    mocked_embeddings_client = AsyncMock()
+    mocked_embeddings_client.search_in_collection.return_value = _search_response()
+    patched_embeddings_client.return_value = mocked_embeddings_client
+
+    result = runner.invoke(
+        ai,
+        [
+            "embeddings",
+            "search",
+            "--vector",
+            "[0.5, 0.25]",
+            "--collection",
+            "c",
+            "--top-k",
+            "3",
+            "--filter",
+            "model=hist",
+            "--format",
+            "json",
+        ],
+        obj=mock_ctx_obj,
+    )
+    assert result.exit_code == 0, result.output
+
+    mocked_embeddings_client.search_in_collection.assert_called_once_with(
+        collection_name="c",
+        input=[0.5, 0.25],
+        top_k=3,
+        min_value=None,
+        max_value=None,
+        distance_metric="cosine_similarity",
+        filters={"model": "hist"},
+        exclude_info=False,
+    )
+    output = json.loads(result.output)
+    assert output["embeddings"][0]["value"] == 0.9
+    assert "vector" not in output["embeddings"][0]["embedding"]
+
+
+@patch("gen3.cli.ai.utils.EmbeddingsClient")
+def test_search_embeddings_across_collections(
+    patched_embeddings_client, runner, tmp_path, mock_ctx_obj
+):
+    mocked_embeddings_client = AsyncMock()
+    mocked_embeddings_client.search_across_collections.return_value = _search_response()
+    patched_embeddings_client.return_value = mocked_embeddings_client
+
+    vector_file = tmp_path / "query.json"
+    vector_file.write_text(json.dumps([0.5, 0.25]))
+
+    result = runner.invoke(
+        ai,
+        [
+            "embeddings",
+            "search",
+            "--vector-file",
+            str(vector_file),
+            "--vector-type",
+            "halfvec",
+            "--include-vectors",
+            "--format",
+            "json",
+        ],
+        obj=mock_ctx_obj,
+    )
+    assert result.exit_code == 0, result.output
+
+    _, kwargs = mocked_embeddings_client.search_across_collections.call_args
+    assert kwargs["collections"] is None
+    assert kwargs["vector_type"] == "halfvec"
+    assert kwargs["input"] == [0.5, 0.25]
+    assert json.loads(result.output)["embeddings"][0]["embedding"]["vector"] == [
+        0.5,
+        0.25,
+    ]
+
+
+@patch("gen3.cli.ai.utils.EmbeddingsClient")
+def test_search_embeddings_invalid_input(
+    patched_embeddings_client, runner, mock_ctx_obj
+):
+    for args, message in [
+        ([], "exactly one of --vector or --vector-file"),
+        (["--vector", "not-json"], "not valid JSON"),
+        (["--vector", '{"a": 1}'], "must be a JSON list"),
+        (["--vector", "[0.1]", "--filter", "no-equals"], "expected KEY=VALUE"),
+    ]:
+        result = runner.invoke(ai, ["embeddings", "search", *args], obj=mock_ctx_obj)
+        assert result.exit_code == 1, args
+        assert message in result.output, args
+
+    patched_embeddings_client.return_value.search_across_collections.assert_not_called()

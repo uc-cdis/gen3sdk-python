@@ -40,11 +40,13 @@ from gen3.cli.ai.embeddings import (
     convert_embeddings,
     delete_embeddings,
     publish_embeddings,
+    search_embeddings,
 )
 from gen3.cli.ai.embeddings_collections import (
     create_collection,
     delete_collection,
     read_collections,
+    update_collection,
 )
 
 
@@ -85,7 +87,9 @@ embeddings.add_command(publish_embeddings, name="publish")
 embeddings.add_command(delete_embeddings, name="delete")
 embeddings.add_command(chunk_and_embed_text, name="embed-files")
 embeddings.add_command(convert_embeddings, name="convert")
+embeddings.add_command(search_embeddings, name="search")
 
 collections.add_command(create_collection, name="create")
 collections.add_command(read_collections, name="read")
+collections.add_command(update_collection, name="update")
 collections.add_command(delete_collection, name="delete")

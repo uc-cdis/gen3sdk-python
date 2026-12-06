@@ -7,12 +7,18 @@ import sys
 import traceback
 
 import click
+import httpx
 from tqdm.auto import tqdm
 import indexclient.client as indexclient
 
 from gen3 import logging
-from gen3.ai import EmbeddingsClient, LocalEmbeddingClient
-from gen3.cli.ai.utils import chunk_text, get_all_nested_files, get_embeddings_client
+from gen3.ai import MAX_EMBEDDINGS_PER_REQUEST, EmbeddingsClient, LocalEmbeddingClient
+from gen3.cli.ai.utils import (
+    chunk_text,
+    click_echo_dict_format,
+    get_all_nested_files,
+    get_embeddings_client,
+)
 from gen3.index import Gen3Index
 from gen3.utils import get_or_create_event_loop_for_thread
 
@@ -186,12 +192,14 @@ def convert_embeddings(
             collection_name: Target collection (falls back to --default-collection)
               collection_id: Optional. If set, must match the ID of the target collection
                       authz: Optional authz resource path (defaults to the collection's path)
+               embedding_id: Optional. With --overwrite, replaces that existing embedding
+                       self: Ignored, so the output manifest of a publish can be republished
          **metadata columns: any additional columns are treated as metadata for the embedding
 
         Example usage:
 
         \b
-            gen3 ai embeddings publish --collection "ctds-github-md" --manifest_file embeddings.tsv
+            gen3 ai embeddings publish embeddings.tsv --default-collection "ctds-github-md"
         """),
 )
 @click.argument(
@@ -202,8 +210,13 @@ def convert_embeddings(
 @click.option(
     "--batch-size",
     "batch_size",
-    help="max number of embeddings to collect before pushing to API in bulk per collection",
-    default=1000,
+    type=click.IntRange(1, MAX_EMBEDDINGS_PER_REQUEST),
+    help=(
+        "max number of embeddings to collect before pushing to API in bulk. Lower this for "
+        "large vectors: the API limits the size of each request (64 MB by default)"
+    ),
+    default=MAX_EMBEDDINGS_PER_REQUEST,
+    show_default=True,
 )
 @click.option(
     "--default-collection",
@@ -264,7 +277,14 @@ def publish_embeddings(
         open(out_manifest_file, "w").close()
 
         # build metadata columns list (exclude embedding and collection fields)
-        excluded = {"embedding", "collection_id", "collection_name", "authz"}
+        excluded = {
+            "embedding",
+            "embedding_id",
+            "collection_id",
+            "collection_name",
+            "authz",
+            "self",
+        }
         metadata_cols = [
             c for c in getattr(reader, "fieldnames", []) if c not in excluded
         ]
@@ -338,6 +358,8 @@ def publish_embeddings(
 
                 metadata = {k: row[k] for k in metadata_cols if k in row}
                 embedding_content = {"embedding": embedding, "metadata": metadata}
+                if row.get("embedding_id"):
+                    embedding_content["embedding_id"] = row["embedding_id"]
 
                 # this presumes that all rows have the same metadata keys since it's based
                 # on the overall columns of the manifest
@@ -421,30 +443,323 @@ def _get_collection_id_and_name(
         sys.exit(1)
 
     if collection_name not in COLLECTION_NAME_TO_ID_CACHE:
-        collection = asyncio.run(
-            client.list_collections(collection_name=collection_name)
-        )
-        if not collection:
+        try:
+            collection = asyncio.run(client.get_collection(collection_name))
+        except httpx.HTTPStatusError as exc:
             click.echo(
-                f"Failed to resolve a collection. Given collection_name:'{collection_name}' / default_collection:'{default_collection}'",
+                f"Failed to resolve a collection. Given collection_name:'{collection_name}' / default_collection:'{default_collection}'. Error: {exc}",
                 err=True,
             )
             sys.exit(1)
-        COLLECTION_NAME_TO_ID_CACHE[collection_name] = collection[0]["id"]
+        COLLECTION_NAME_TO_ID_CACHE[collection_name] = collection["id"]
 
     return COLLECTION_NAME_TO_ID_CACHE[collection_name], collection_name
 
 
+async def _delete_embeddings(
+    client: EmbeddingsClient,
+    collection_name: str,
+    embedding_ids: list[str],
+    concurrency: int,
+) -> list[tuple[str, Exception]]:
+    """
+    Delete embeddings concurrently, continuing past failures.
+
+    Returns:
+        list of (embedding_id, error) for each delete that failed
+    """
+    semaphore = asyncio.Semaphore(concurrency)
+    failures = []
+
+    with tqdm(total=len(embedding_ids), desc="Deleting embeddings") as pbar:
+
+        async def delete_one(embedding_id: str):
+            async with semaphore:
+                try:
+                    await client.delete_embedding(collection_name, embedding_id)
+                except httpx.HTTPError as exc:
+                    failures.append((embedding_id, exc))
+            pbar.update(1)
+
+        await asyncio.gather(
+            *(delete_one(embedding_id) for embedding_id in embedding_ids)
+        )
+
+    return failures
+
+
 @click.command(
     "delete",
-    help="[Not Implemented Yet] Deletes specified embeddings data in local files from Gen3 instance.",
+    help=("""
+        Delete embeddings from a collection.
+
+        Provide the embedding IDs as arguments, or a CSV/TSV manifest with an `embedding_id`
+        column, such as the output manifest of `gen3 ai embeddings publish`.
+
+        Example usage:
+
+        \b
+            gen3 ai embeddings delete --collection test_expr <embedding_id> <embedding_id>
+            gen3 ai embeddings delete --collection test_expr --manifest-file test_expr_output.tsv
+        """),
+)
+@click.option(
+    "--collection",
+    "collection_name",
+    required=True,
+    help="Name of the collection the embeddings are in.",
+)
+@click.option(
+    "--manifest-file",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="CSV/TSV with an `embedding_id` column of the embeddings to delete.",
+)
+@click.option(
+    "--concurrency",
+    type=click.IntRange(1, 100),
+    default=10,
+    show_default=True,
+    help="Number of deletes to send at once.",
+)
+@click.option(
+    "--yes",
+    "-y",
+    is_flag=True,
+    default=False,
+    help="Delete without asking for confirmation.",
+)
+@click.argument("embedding_ids", nargs=-1)
+@click.pass_context
+def delete_embeddings(
+    ctx,
+    collection_name: str,
+    manifest_file: str | None,
+    concurrency: int,
+    yes: bool,
+    embedding_ids: tuple[str, ...],
+):
+    """
+    Delete embeddings from a collection.
+
+    See above `help` for more details.
+    """
+    if manifest_file and embedding_ids:
+        click.echo(
+            "Error: provide either embedding IDs or --manifest-file, not both.",
+            err=True,
+        )
+        sys.exit(1)
+
+    embedding_ids = list(embedding_ids)
+    if manifest_file:
+        manifest_file_name = click.format_filename(manifest_file)
+        delimiter = "\t" if manifest_file_name.endswith(".tsv") else ","
+        with open(manifest_file_name) as file:
+            reader = csv.DictReader(file, delimiter=delimiter)
+            if "embedding_id" not in (reader.fieldnames or []):
+                click.echo(
+                    f"Error: '{manifest_file_name}' has no `embedding_id` column.",
+                    err=True,
+                )
+                sys.exit(1)
+            embedding_ids = [
+                row["embedding_id"] for row in reader if row["embedding_id"]
+            ]
+
+    if not embedding_ids:
+        click.echo("Error: no embedding IDs to delete.", err=True)
+        sys.exit(1)
+
+    if not yes:
+        click.confirm(
+            f"Permanently delete {len(embedding_ids)} embedding(s) from collection "
+            f"'{collection_name}'?",
+            abort=True,
+        )
+
+    client = get_embeddings_client(ctx)
+    failures = asyncio.run(
+        _delete_embeddings(client, collection_name, embedding_ids, concurrency)
+    )
+
+    for embedding_id, error in failures:
+        click.echo(f"Failed to delete embedding '{embedding_id}': {error}", err=True)
+
+    click.echo(
+        f"Deleted {len(embedding_ids) - len(failures)} of {len(embedding_ids)} "
+        f"embedding(s) from collection '{collection_name}'."
+    )
+    if failures:
+        sys.exit(1)
+
+
+@click.command(
+    "search",
+    help=("""
+        Search embeddings for the ones nearest to a query vector.
+
+        With one --collection, searches that collection. With several, or none, searches
+        across collections: none means every collection you can read that matches the
+        query vector's dimensions and --vector-type.
+
+        Example usage:
+
+        \b
+            gen3 ai embeddings search --vector-file query.json --collection test_hist --top-k 5
+            gen3 ai embeddings search --vector "[0.1, 0.2, ...]" --filter model=hist
+        """),
+)
+@click.option(
+    "--vector",
+    default=None,
+    help="Query vector as a JSON list of floats.",
+)
+@click.option(
+    "--vector-file",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="File containing the query vector as a JSON list of floats.",
+)
+@click.option(
+    "--collection",
+    "collections",
+    multiple=True,
+    help="Collection to search. Can be supplied multiple times.",
+)
+@click.option("--top-k", type=int, default=10, show_default=True)
+@click.option(
+    "--distance-metric",
+    type=click.Choice(
+        [
+            "cosine_similarity",
+            "cosine_distance",
+            "l2_distance",
+            "l1_distance",
+            "inner_product",
+        ]
+    ),
+    default="cosine_similarity",
+    show_default=True,
+    help="Smaller is closer for every metric except cosine_similarity.",
+)
+@click.option("--min-value", type=float, default=None, help="Minimum score to include.")
+@click.option("--max-value", type=float, default=None, help="Maximum score to include.")
+@click.option(
+    "--filter",
+    "filters",
+    multiple=True,
+    help="Metadata filter as KEY=VALUE. Can be supplied multiple times.",
+)
+@click.option(
+    "--vector-type",
+    type=click.Choice(["vector", "halfvec"]),
+    default="vector",
+    show_default=True,
+    help="Collection storage type to search, when searching across collections.",
+)
+@click.option(
+    "--exclude-info",
+    is_flag=True,
+    default=False,
+    help="Omit collection, authz, metadata, and self link from each result.",
+)
+@click.option(
+    "--include-vectors",
+    is_flag=True,
+    default=False,
+    help="Include each result's vector in the output.",
+)
+@click.option(
+    "--format",
+    help="Format of output: `json` / `pretty_json` / `text`. Default is `text`",
+    default="text",
 )
 @click.pass_context
-def delete_embeddings(ctx):
+def search_embeddings(
+    ctx,
+    vector: str | None,
+    vector_file: str | None,
+    collections: tuple[str, ...],
+    top_k: int,
+    distance_metric: str,
+    min_value: float | None,
+    max_value: float | None,
+    filters: tuple[str, ...],
+    vector_type: str,
+    exclude_info: bool,
+    include_vectors: bool,
+    format: str,
+):
     """
-    Deletes specified embeddings data in local files from Gen3 instance.
+    Search embeddings for the ones nearest to a query vector.
+
+    See above `help` for more details.
     """
-    raise NotImplementedError("`gen3 ai embeddings delete` is not implemented yet.")
+    if bool(vector) == bool(vector_file):
+        click.echo("Error: provide exactly one of --vector or --vector-file.", err=True)
+        sys.exit(1)
+
+    try:
+        if vector_file:
+            with open(click.format_filename(vector_file)) as file:
+                query_vector = json.load(file)
+        else:
+            query_vector = json.loads(vector)
+    except json.JSONDecodeError as exc:
+        click.echo(f"Error: query vector is not valid JSON: {exc}", err=True)
+        sys.exit(1)
+
+    if not isinstance(query_vector, list):
+        click.echo("Error: query vector must be a JSON list of floats.", err=True)
+        sys.exit(1)
+
+    metadata_filters = {}
+    for metadata_filter in filters:
+        key, separator, value = metadata_filter.partition("=")
+        if not separator or not key:
+            click.echo(
+                f"Error: invalid --filter '{metadata_filter}', expected KEY=VALUE.",
+                err=True,
+            )
+            sys.exit(1)
+        metadata_filters[key] = value
+
+    search_options = {
+        "input": query_vector,
+        "top_k": top_k,
+        "min_value": min_value,
+        "max_value": max_value,
+        "distance_metric": distance_metric,
+        "filters": metadata_filters or None,
+        "exclude_info": exclude_info,
+    }
+
+    client = get_embeddings_client(ctx)
+    try:
+        if len(collections) == 1:
+            results = asyncio.run(
+                client.search_in_collection(
+                    collection_name=collections[0], **search_options
+                )
+            )
+        else:
+            results = asyncio.run(
+                client.search_across_collections(
+                    collections=list(collections) or None,
+                    vector_type=vector_type,
+                    **search_options,
+                )
+            )
+    except httpx.HTTPError as exc:
+        click.echo(f"Failed to search: {exc}", err=True)
+        sys.exit(1)
+
+    if not include_vectors:
+        for result in results.get("embeddings", []):
+            result.get("embedding", {}).pop("vector", None)
+
+    click_echo_dict_format(results, format=format)
 
 
 @click.command()
