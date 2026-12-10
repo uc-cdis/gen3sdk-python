@@ -630,7 +630,16 @@
                 <span class="n">filename</span> <span class="o">=</span> <span class="n">Gen3File</span><span class="o">.</span><span class="n">_format_filename_static</span><span class="p">(</span>
                     <span class="n">guid</span><span class="p">,</span> <span class="n">original_filename</span><span class="p">,</span> <span class="n">filename_format</span>
                 <span class="p">)</span>
-                <span class="n">filepath</span> <span class="o">=</span> <span class="n">download_path</span> <span class="o">/</span> <span class="n">filename</span>
+                <span class="c1"># The file name comes from the server, so refuse names that would</span>
+                <span class="c1"># land outside download_path (e.g. "../x" or an absolute path).</span>
+                <span class="n">safe_path</span> <span class="o">=</span> <span class="n">safe_join</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">download_path</span><span class="p">),</span> <span class="n">filename</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">safe_path</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="k">return</span> <span class="p">{</span>
+                        <span class="s2">"guid"</span><span class="p">:</span> <span class="n">guid</span><span class="p">,</span>
+                        <span class="s2">"status"</span><span class="p">:</span> <span class="s2">"failed"</span><span class="p">,</span>
+                        <span class="s2">"error"</span><span class="p">:</span> <span class="sa">f</span><span class="s2">"Unsafe file name from server: </span><span class="si">{</span><span class="n">original_filename</span><span class="si">!r}</span><span class="s2">"</span><span class="p">,</span>
+                    <span class="p">}</span>
+                <span class="n">filepath</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">safe_path</span><span class="p">)</span>
 
                 <span class="k">if</span> <span class="n">skip_completed</span> <span class="ow">and</span> <span class="n">filepath</span><span class="o">.</span><span class="n">exists</span><span class="p">():</span>
                     <span class="k">return</span> <span class="p">{</span>
