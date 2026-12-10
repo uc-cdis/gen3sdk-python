@@ -571,7 +571,16 @@ class Gen3File:
                 filename = Gen3File._format_filename_static(
                     guid, original_filename, filename_format
                 )
-                filepath = download_path / filename
+                # The file name comes from the server, so refuse names that would
+                # land outside download_path (e.g. "../x" or an absolute path).
+                safe_path = safe_join(str(download_path), filename)
+                if safe_path is None:
+                    return {
+                        "guid": guid,
+                        "status": "failed",
+                        "error": f"Unsafe file name from server: {original_filename!r}",
+                    }
+                filepath = Path(safe_path)
 
                 if skip_completed and filepath.exists():
                     return {

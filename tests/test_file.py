@@ -2,12 +2,14 @@
 Tests gen3.file.Gen3File for calls
 """
 
+import asyncio
 from unittest.mock import patch, MagicMock
 import pytest
 import tempfile
 from pathlib import Path
 from requests import HTTPError
 
+from gen3.file import Gen3File
 
 NO_UPLOAD_ACCESS_MESSAGE = """
     You do not have access to upload data. 
@@ -442,9 +444,11 @@ def test_download_single_success(gen3_file):
     """
     gen3_file._auth_provider._refresh_token = {"api_key": "123"}
 
-    with patch.object(gen3_file, "get_presigned_url") as mock_presigned, patch(
-        "gen3.file.requests.get"
-    ) as mock_get, patch("gen3.index.Gen3Index.get_record") as mock_index:
+    with (
+        patch.object(gen3_file, "get_presigned_url") as mock_presigned,
+        patch("gen3.file.requests.get") as mock_get,
+        patch("gen3.index.Gen3Index.get_record") as mock_index,
+    ):
         mock_presigned.return_value = {"url": "https://fake-url.com/file"}
         mock_index.return_value = {"file_name": "test-file.txt"}
         mock_response = MagicMock()
@@ -471,9 +475,11 @@ def test_download_single_failed(gen3_file):
     """
     gen3_file._auth_provider._refresh_token = {"api_key": "123"}
 
-    with patch.object(gen3_file, "get_presigned_url") as mock_presigned, patch(
-        "gen3.file.requests.get"
-    ) as mock_get, patch("gen3.index.Gen3Index.get_record") as mock_index:
+    with (
+        patch.object(gen3_file, "get_presigned_url") as mock_presigned,
+        patch("gen3.file.requests.get") as mock_get,
+        patch("gen3.index.Gen3Index.get_record") as mock_index,
+    ):
         mock_presigned.return_value = {"url": "https://fake-url.com/file"}
         mock_index.return_value = {"file_name": "test-file.txt"}
         mock_response = MagicMock()
@@ -534,6 +540,89 @@ async def test_async_download_multiple_success(gen3_file, mock_manifest_data):
         )
 
         assert len(result["succeeded"]) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server_file_name", ["../escaped.txt", "a/../../escaped.txt", "/etc/escaped.txt"]
+)
+async def test_download_single_async_refuses_path_traversal(server_file_name):
+    """
+    A file name from the server that would resolve outside download_path
+    is refused, and nothing is fetched or written.
+    """
+    auth_provider = MagicMock()
+    auth_provider.get_access_token.return_value = "fake_token"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        download_path = Path(tmp) / "downloads"
+        with (
+            patch.object(
+                Gen3File,
+                "_get_metadata",
+                return_value={"file_name": server_file_name},
+            ),
+            patch.object(Gen3File, "_get_presigned_url_async") as mock_presigned,
+            patch.object(Gen3File, "_download_content") as mock_download,
+        ):
+            result = await Gen3File._download_single_async(
+                session=MagicMock(),
+                guid="test-guid",
+                endpoint="https://example.com",
+                auth_provider=auth_provider,
+                download_path=download_path,
+                filename_format="original",
+                protocol=None,
+                semaphore=asyncio.Semaphore(1),
+                skip_completed=False,
+                rename=False,
+            )
+
+        assert result["status"] == "failed"
+        assert "Unsafe file name" in result["error"]
+        mock_presigned.assert_not_called()
+        mock_download.assert_not_called()
+        assert list(Path(tmp).rglob("escaped.txt")) == []
+
+
+@pytest.mark.asyncio
+async def test_download_single_async_allows_prefixed_guid_subfolder():
+    """
+    GUIDs with a prefix (e.g. "dg.4503/abc") are still saved inside
+    download_path when filename_format is "guid".
+    """
+    auth_provider = MagicMock()
+    auth_provider.get_access_token.return_value = "fake_token"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        download_path = Path(tmp)
+        with (
+            patch.object(Gen3File, "_get_metadata", return_value={"file_name": None}),
+            patch.object(
+                Gen3File,
+                "_get_presigned_url_async",
+                return_value={"url": "https://example.com/presigned"},
+            ),
+            patch.object(
+                Gen3File, "_download_content", return_value=True
+            ) as mock_download,
+        ):
+            result = await Gen3File._download_single_async(
+                session=MagicMock(),
+                guid="dg.4503/abc",
+                endpoint="https://example.com",
+                auth_provider=auth_provider,
+                download_path=download_path,
+                filename_format="guid",
+                protocol=None,
+                semaphore=asyncio.Semaphore(1),
+                skip_completed=False,
+                rename=False,
+            )
+
+        assert result["status"] != "failed"
+        written_to = mock_download.call_args.args[3]
+        assert written_to == download_path / "dg.4503" / "abc"
 
 
 def test_get_presigned_urls_batch(gen3_file):
