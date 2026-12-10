@@ -13,12 +13,14 @@ import gen3.cli.configure as configure
 import gen3.cli.objects as objects
 import gen3.cli.file as file
 import gen3.cli.drs_pull as drs_pull
+import gen3.cli.dpop as dpop
 import gen3.cli.users as users
 import gen3.cli.wrap as wrap
 import gen3.cli.download as download
 import gen3
 from gen3 import logging as sdklogging
 from gen3.cli import nih
+from gen3.cli import nextflow
 
 
 class AuthFactory:
@@ -34,7 +36,7 @@ class AuthFactory:
         return self._cache
 
 
-@click.group()
+@click.group(epilog="FHIR commands require extras. See: poetry install --all-extras")
 @click.option(
     "--auth",
     "auth_config",
@@ -146,6 +148,36 @@ main.add_command(file.file)
 main.add_command(download.download_single, name="download-single")
 main.add_command(download.download_multiple, name="download-multiple")
 main.add_command(nih.nih)
+main.add_command(dpop.dpop)
 main.add_command(users.users)
 main.add_command(wrap.run)
+main.add_command(nextflow.nextflow)
+
+# optional fhir subcommand dependent on whether user installed FHIR extras
+try:
+    import gen3.cli.fhir as fhir
+
+    main.add_command(fhir.fhir)
+except ModuleNotFoundError as e:
+    # any other missing module is a real bug, not a missing extra
+    if e.name != "fhirpathpy":
+        raise
+
+    @click.group(
+        name="fhir",
+        # without invoke_without_command click never calls fhir() for `gen3 fhir <subcommand>` and
+        # reports "Missing command." instead of the extras message
+        invoke_without_command=True,
+        epilog="Requires FHIR packages which aren't installed by default. Install the 'fhir' extras: poetry install --all-extras",
+    )
+    @click.argument("args", nargs=-1, type=click.UNPROCESSED)
+    def fhir(args):
+        """Commands for FHIR data processing: transform & cleanup"""
+        raise click.ClickException(
+            "FHIR commands require the 'fhir' extras: poetry install --all-extras"
+        )
+
+    main.add_command(fhir)
+
+
 main()
