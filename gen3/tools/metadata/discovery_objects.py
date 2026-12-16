@@ -88,7 +88,7 @@ async def output_discovery_objects(
         )
 
     with tempfile.TemporaryDirectory() as metadata_cache_dir:
-        partial_metadata, all_fields, num_tags = read_mds_into_cache(
+        all_metadata, all_fields, num_tags = read_mds_into_cache(
             limit,
             MAX_GUIDS_PER_REQUEST,
             mds,
@@ -154,16 +154,15 @@ async def output_discovery_objects(
                 auth, output_filename_suffix, ".json"
             )
             output_metadata = []
-            dataset_guids = dataset_guids if dataset_guids else partial_metadata.keys()
+            dataset_guids = dataset_guids if dataset_guids else all_metadata.keys()
             for guid in dataset_guids:
+                # skip datasets that weren't fetched, same as the TSV output
+                if guid not in all_metadata:
+                    continue
                 true_guid = guid
                 if use_agg_mds:
                     true_guid = guid.split("__")[1]
-                metadata = (
-                    partial_metadata[guid]["gen3_discovery"]["objects"]
-                    if "objects" in partial_metadata[guid]["gen3_discovery"].keys()
-                    else []
-                )
+                metadata = all_metadata[guid]["gen3_discovery"].get("objects", [])
                 for obj in metadata:
                     output_metadata.append({"dataset_guid": true_guid, **obj})
 

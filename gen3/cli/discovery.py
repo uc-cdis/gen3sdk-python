@@ -253,12 +253,10 @@ def objects():
     pass
 
 
-@click.command(
-    help="""
+@click.command(help="""
     Outputs a TSV with populated information. [DATASET_GUIDS] argument is
     a variable number of datasets, e.g. 'phs000001.v1.p1.c1 phs000002.v1.p1.c1'
-    """
-)
+    """)
 @click.argument(
     "dataset_guids",
     nargs=-1,
@@ -289,9 +287,20 @@ def objects():
     default="tsv",
     show_default=True,
 )
+@click.option(
+    "--limit",
+    "limit",
+    help=(
+        "max number of discovery metadata records (datasets) to fetch objects from. "
+        "If you are missing objects, you may need to bump this up."
+    ),
+    default=500,
+    type=int,
+    show_default=True,
+)
 @click.pass_context
 def discovery_objects_read(
-    ctx, dataset_guids, only_object_guids, template, output_format
+    ctx, dataset_guids, only_object_guids, template, output_format, limit
 ):
     """
     Download the discovery objects from dataset(s) from a commons into TSV file.
@@ -308,6 +317,7 @@ def discovery_objects_read(
             auth,
             dataset_guids=dataset_guids,
             endpoint=endpoint,
+            limit=limit,
             template=template,
             output_format=output_format,
             only_object_guids=only_object_guids,
@@ -320,16 +330,14 @@ def discovery_objects_read(
             click.echo(obj["guid"])
 
 
-@click.command(
-    help="""
+@click.command(help="""
     Takes a TSV as input and writes the specified objects GUIDs and defined metadata into Gen3's
     Metadata API, under a Discovery Metadata record for the dataset. The specified content from
     the TSV goes into an 'objects' block of the dataset's metadata.
     If dataset_guid already exists, update, if it doesn't already exist, create it.
     Use 'discovery objects read --template' to get a TSV with the minimum required columns
     to publish.
-    """
-)
+    """)
 @click.argument(
     "file",
     required=True,

@@ -270,6 +270,62 @@ def test_discovery_tsv_export_with_large_limit_reads_multiple_pages(
     ]
 
 
+@patch("gen3.tools.metadata.discovery._create_metadata_output_filename")
+@patch("gen3.metadata.Gen3Metadata.query")
+def test_discovery_json_export_with_large_limit_reads_multiple_pages(
+    metadata_query_patch, metadata_file_patch, gen3_auth, tmp_path
+):
+    """
+    Test that JSON output includes records from every paginated MDS query,
+    not just the last page (which is empty when MDS runs out of records).
+    """
+    output_filename = tmp_path / "discovery_metadata.json"
+    metadata_file_patch.return_value = str(output_filename)
+    metadata_query_patch.side_effect = [
+        {
+            "guid_one": {
+                "_guid_type": "discovery_metadata",
+                "gen3_discovery": {"dbgap_accession": "phs004546.v1.p1.c1"},
+            }
+        },
+        {
+            "guid_two": {
+                "_guid_type": "discovery_metadata",
+                "gen3_discovery": {"dbgap_accession": "phs000007.v1.p1.c1"},
+            }
+        },
+        {},
+    ]
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(
+            output_expanded_discovery_metadata(
+                gen3_auth,
+                endpoint="excommons.org",
+                limit=6000,
+                output_format="json",
+            )
+        )
+    finally:
+        loop.close()
+
+    with open(output_filename, encoding="utf-8") as output_file:
+        assert json.load(output_file) == [
+            {
+                "guid": "guid_one",
+                "_guid_type": "discovery_metadata",
+                "gen3_discovery": {"dbgap_accession": "phs004546.v1.p1.c1"},
+            },
+            {
+                "guid": "guid_two",
+                "_guid_type": "discovery_metadata",
+                "gen3_discovery": {"dbgap_accession": "phs000007.v1.p1.c1"},
+            },
+        ]
+    assert metadata_query_patch.call_count == 3
+
+
 @patch("gen3.metadata.Gen3Metadata.async_create")
 @pytest.mark.parametrize("ignore_empty_columns", [True, False])
 def test_discovery_publish_omit_empty_columns(
