@@ -75,7 +75,7 @@ async def output_expanded_discovery_metadata(
         )
 
     with tempfile.TemporaryDirectory() as metadata_cache_dir:
-        partial_metadata, all_fields, num_tags = read_mds_into_cache(
+        all_metadata, all_fields, num_tags = read_mds_into_cache(
             limit,
             MAX_GUIDS_PER_REQUEST,
             mds,
@@ -131,7 +131,7 @@ async def output_expanded_discovery_metadata(
                 auth, guid_type, output_filename_suffix, ".json"
             )
             output_metadata = []
-            for guid, metadata in partial_metadata.items():
+            for guid, metadata in all_metadata.items():
                 true_guid = guid
                 if use_agg_mds:
                     true_guid = guid.split("__")[1]
@@ -156,7 +156,14 @@ def read_mds_into_cache(
         guid_type (str): intended GUID type for query, defaults to discovery_metadata
         use_agg_mds (bool): whether to use AggMDS during export, defaults to False
         metadata_cache_dir (TemporaryDirectory): the temporary directory to write the mds query results to
+
+    Returns:
+        tuple: (all_metadata, all_fields, num_tags) where all_metadata is a dict of guid to
+            full mds record across every page fetched,
+            all_fields is the set of gen3_discovery fields seen, and num_tags is the max
+            number of tags on any record
     """
+    all_metadata = {}
     all_fields = set()
     num_tags = 0
 
@@ -180,6 +187,7 @@ def read_mds_into_cache(
             }
 
         if len(partial_metadata):
+            all_metadata.update(partial_metadata)
             for guid, guid_metadata in partial_metadata.items():
                 with open(
                     f"{metadata_cache_dir}/{guid.replace('/', '_')}",
@@ -194,7 +202,7 @@ def read_mds_into_cache(
                     )
         else:
             break
-    return (partial_metadata, all_fields, num_tags)
+    return (all_metadata, all_fields, num_tags)
 
 
 def combine_discovery_metadata(
@@ -285,17 +293,17 @@ def combine_discovery_metadata(
     custom_manifests_mapping_config["row_column_name"] = (
         metadata_prefix + metadata_column_to_map
     )
-    custom_manifests_mapping_config[
-        "indexing_manifest_column_name"
-    ] = discovery_column_to_map_on
+    custom_manifests_mapping_config["indexing_manifest_column_name"] = (
+        discovery_column_to_map_on
+    )
 
     # by default, the functions for parsing the manifests and rows assumes a 1:1
     # mapping. There is an additional function provided for partial string matching
     # which we can use here.
     if not exact_match:
-        custom_manifest_row_parsers[
-            "guids_for_manifest_row"
-        ] = get_guids_for_manifest_row_partial_match
+        custom_manifest_row_parsers["guids_for_manifest_row"] = (
+            get_guids_for_manifest_row_partial_match
+        )
 
     temporary_output_filename = (
         CURRENT_DIR.rstrip("/") + "/temp_" + os.path.basename(output_filename)
