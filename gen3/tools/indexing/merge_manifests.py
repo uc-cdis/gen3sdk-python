@@ -276,11 +276,9 @@ def _get_updated_records(
                     record_to_write.get(GUID_STANDARD_KEY), {}
                 ).update(record_to_write)
             else:
-                record_to_write = copy.deepcopy(record)
-
-                updated_records.setdefault(
-                    record_to_write.get(GUID_STANDARD_KEY), {}
-                ).update(record_to_write)
+                # only add the new record if its GUID isn't there yet, otherwise we
+                # would overwrite what was already merged for that GUID
+                updated_records.setdefault(new_guid, copy.deepcopy(record))
                 updated_records.setdefault(
                     existing_record.get(GUID_STANDARD_KEY), {}
                 ).update(existing_record)
