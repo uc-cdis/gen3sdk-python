@@ -1,4 +1,5 @@
 import csv
+import itertools
 import pytest
 from gen3.tools.indexing.merge_manifests import merge_bucket_manifests
 from gen3.tools.utils import MD5_STANDARD_KEY, GUID_STANDARD_KEY
@@ -52,6 +53,44 @@ def test_multiple_guids_per_hash():
     ) == _get_tsv_data(
         "tests/merge_manifests/multiple_guids_per_hash/expected-merged-output-manifest.tsv"
     )
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(range(3))))
+def test_multiple_guids_per_hash_any_file_order(tmp_path, order):
+    """
+    Test that no URL is lost when a GUID shows up in more than one manifest and
+    another GUID has the same hash, whatever order the manifests are read in.
+    """
+    rows = [
+        ("dg/123", "s3://bucket/cats"),
+        ("dg/124", "s3://bucket/dogs"),
+        ("dg/123", "gs://bucket/cats"),
+    ]
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    for file_number, row_number in enumerate(order):
+        guid, url = rows[row_number]
+        (input_dir / f"manifest{file_number}.tsv").write_text(
+            "guid\tmd5\tsize\turls\n"
+            f"{guid}\tf7cbeb4f7fcc139d95cb9cc1cf0696ec\t42\t{url}\n"
+        )
+
+    output_manifest = tmp_path / "output.tsv"
+    merge_bucket_manifests(
+        directory=str(input_dir),
+        output_manifest=str(output_manifest),
+        allow_mult_guids_per_hash=True,
+    )
+
+    with open(output_manifest) as file:
+        urls = {
+            row["guid"]: set(row["urls"].split())
+            for row in csv.DictReader(file, delimiter="\t")
+        }
+    assert urls == {
+        "dg/123": {"s3://bucket/cats", "gs://bucket/cats"},
+        "dg/124": {"s3://bucket/dogs"},
+    }
 
 
 def test_same_guid_for_same_hash():
