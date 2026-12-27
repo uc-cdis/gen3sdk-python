@@ -387,7 +387,7 @@ def ingest_bundle_manifest(
     logging.info("Published all {} bundles".format(total))
     logging.info("Start writng output manifest . . .")
 
-    _write_csv(records)
+    _write_csv(records, out_manifest_file)
 
     logging.info("Output csv created")
     logging.info("Done!")
