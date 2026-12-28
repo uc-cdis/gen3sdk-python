@@ -35,6 +35,29 @@ def test_replace_bundle_name_with_guid():
     assert list_with_guid == expected_list
 
 
+def test_ingest_bundle_manifest_writes_out_manifest_file(tmp_path):
+    """
+    The output manifest is written to the path given in `out_manifest_file`
+    """
+    manifest = tmp_path / "manifest.csv"
+    manifest.write_text(
+        "bundle_name,ids\nA,dg.TEST/f2a39f98-6ae1-48a5-8d48-825a0c52a22b\n"
+    )
+    out_manifest = tmp_path / "out.csv"
+    response = MagicMock(status_code=200)
+    response.json.return_value = {"bundle_id": "51eea3c7-cbbb-4d32-9045-c626f302e1ef"}
+
+    with patch(
+        "gen3.tools.bundle.ingest_manifest.requests.post", return_value=response
+    ):
+        records = ingest_bundle_manifest(
+            "https://example.com", str(manifest), out_manifest_file=str(out_manifest)
+        )
+
+    assert len(records) == 1
+    assert "51eea3c7-cbbb-4d32-9045-c626f302e1ef" in out_manifest.read_text()
+
+
 def test_valid_ingest_bundle_manifest(gen3_index, indexd_server, drs_endpoint):
     """
     Test valid manifest
